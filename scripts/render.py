@@ -1,4 +1,6 @@
 """Frame-accurate hard cuts, overlays, review, and local delivery."""
+import csv
+import io
 import json
 import math
 import subprocess as sp
@@ -6,7 +8,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from city_film import FF, audio_hash, probe, require, run, write_csv
+from city_film import (FF, VIDEO_DIRS, audio_hash, probe, require, run, should_push,
+                       source_rows, still_plan, still_shot, write_csv)
 
 
 def timeline(d):
@@ -14,6 +17,37 @@ def timeline(d):
     for i, s in enumerate(d["shots"], 1):
         yield i, start, s["end"], s
         start = s["end"]
+
+
+def push_segments(d):
+    """Map 1-based shot numbers to (offset, total frames) on one forward move."""
+    mode = d.get("still_motion", "hold")
+    moves = {i: (0, b-a) for i, a, b, s in timeline(d)
+             if should_push(s, b-a, d["fps"], mode)}
+    last = len(d["shots"])
+    if last > 1 and 1 in moves and last in moves:
+        first, final = d["shots"][0], d["shots"][-1]
+        # Continue the same camera move across the repeat boundary of a loop.
+        if (first.get("hero") and final.get("hero")
+                and all(first.get(k) == final.get(k) for k in ("asset", "x", "y", "zoom", "grade"))):
+            offset = moves[last][1]
+            span = offset + moves[1][1]
+            moves[last], moves[1] = (0, span), (offset, span)
+    return moves
+
+
+def push_filters(length, offset, span, fps):
+    # Fractional sampling avoids the one-pixel jumps of integer crop/zoompan.
+    # FFmpeg perspective's output count 'on' starts at 1.
+    amount = min(0.045, 0.02 * (span - 1) / fps)
+    t = f"((on-1+{offset})/{span-1})"
+    eased = f"({t}-0.6*sin(2*PI*{t})/(2*PI))"
+    inset = f"(1-1/(1+{amount:.9f}*{eased}))/2"
+    far = f"1-({inset})"
+    corners = ":".join(f"x{k}='W*({far if k%2 else inset})':y{k}='H*({far if k//2 else inset})'"
+                       for k in range(4))
+    return [f"loop=loop={length-1}:size=1:start=0",
+            f"perspective={corners}:eval=frame:interpolation=cubic"]
 
 
 def stamp(f, fps, srt=False):
@@ -43,11 +77,13 @@ Style: Main,{d['font_zh']},73,&H00FFFFFE,&H00000000,&H00000000,&H78000000,0,0,0,
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"""]
     srt = []
-    rows = [["镜号", "首帧", "尾帧不含", "时长帧", "起始秒", "画面", "素材号", "来源", "蓝晒", "首个源帧", "步长", "定格帧", "动作落帧", "中文", "英文"]]
+    moves = push_segments(d)
+    rows = [["镜号", "首帧", "尾帧不含", "时长帧", "起始秒", "画面", "素材号", "来源", "蓝晒", "首个源帧", "步长", "定格帧", "动作落帧", "中文", "英文", "静图运镜"]]
     for i, a, b, s in timeline(d):
         rows.append([i, a, b, b-a, round(a/fps, 6), s["role"], s["asset"], s["source"],
                      int(s.get("blueprint", False)), s.get("start", ""), s.get("step", ""), s.get("hold", 0),
-                     a + s["hit"] if "hit" in s else "", s["zh"], s["en"]])
+                     a + s["hit"] if "hit" in s else "", s["zh"], s["en"],
+                     "缓推" if i in moves else ("固定" if s["source"] == "still" else "")])
         dark, hero = s.get("dark"), s.get("hero")
         color, halo = ("181210", "DBF4FF") if dark else ("F5FBFF", "090506")
         y = round(1080 * s.get("caption_y", 0.245 if hero else 0.254))
@@ -81,7 +117,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
     write_csv(out/"timeline.csv", rows)
 
 
-def frames(shot, pair, length, size):
+def frames(shot, pair, length, size, fps, move):
     pic, movie = pair
     w, h = size
     count = length - shot.get("hold", 0) if movie else 1
@@ -105,6 +141,9 @@ def frames(shot, pair, length, size):
         sat, contrast, light = map(float, shot["grade"])
         filters += [f"eq=saturation={sat}:contrast={contrast}:brightness={light}"]
     filters += ["format=yuv420p"]
+    if not movie and move:
+        count = length
+        filters += push_filters(length, *move, fps)
     cmd = FF + ["-i", movie or pic, "-an", "-vf", ",".join(filters),
                 "-frames:v", str(count), "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
     stride = w*h*3//2
@@ -123,6 +162,7 @@ def frames(shot, pair, length, size):
 
 def encode(out, d, sources, music):
     fps, (w, h) = d["fps"], d["size"]
+    moves = push_segments(d)
     keys = "expr:" + "+".join(f"eq(n,{a})" for _, a, _, _ in timeline(d))
     args = FF + ["-filter_complex_threads", "2", "-f", "rawvideo", "-framerate", str(fps),
                  "-video_size", f"{w}x{h}", "-pixel_format", "yuv420p", "-colorspace", "bt709",
@@ -143,7 +183,7 @@ def encode(out, d, sources, music):
     with sp.Popen(args, cwd=out, stdin=sp.PIPE) as enc:
         try:
             for (i, a, b, s), pair in zip(timeline(d), sources):
-                for frame in frames(s, pair, b-a, (w, h)):
+                for frame in frames(s, pair, b-a, (w, h), fps, moves.get(i)):
                     enc.stdin.write(frame)
         finally:
             enc.stdin.close()
@@ -162,6 +202,8 @@ def board(out, d):
 
 def verify(out, plan):
     meta = json.loads((out/"export.json").read_text(encoding="utf-8"))
+    if meta.get("stills_only"):
+        plan = still_plan(plan)
     fps = plan["fps"]
     keys = [a for _, a, _, _ in timeline(plan)]
     n = plan["shots"][-1]["end"]
@@ -185,7 +227,7 @@ def verify(out, plan):
     print(f"技术检查通过，双版本各 {n} 帧，{fps} fps，{len(keys)-1} 个切点均有关键帧。还需目检总览并听审。")
 
 
-def pack(p, out, d, sources, music):
+def pack(p, out, d, sources, music, stills_only):
     clips = out / "clips"
     clips.mkdir()
     edges = [str(a) for _, a, _, _ in timeline(d) if a]
@@ -196,7 +238,7 @@ def pack(p, out, d, sources, music):
                    clips/"%02d.mp4"])
     else:
         run(cmd + [clips/"01.mp4"])
-    paths = {p/"plan.json", p/"sources.csv"}
+    paths = set()
     for pair in sources:
         paths.update(src for src in pair if src)
     if music:
@@ -205,6 +247,23 @@ def pack(p, out, d, sources, music):
         v = probe(clips/f"{i:02}.mp4", count=True)
         require(int(v["nb_read_frames"]) == b-a and abs(float(v["start_time"])) < 1e-5, f"第 {i} 段分镜不符")
     with zipfile.ZipFile(out/"edit.zip", "x", compression=zipfile.ZIP_STORED) as z:
+        if stills_only:
+            # A picture-only re-edit must remain renderable without the old clips.
+            z.writestr("plan.json", json.dumps(d, ensure_ascii=False, indent=2) + "\n")
+            with (p/"sources.csv").open(encoding="utf-8-sig", newline="") as f:
+                ledger = list(csv.reader(f))
+            suggestions = {r[0]: r[4] for r in source_rows(d["shots"], d["fps"], "none", d["still_motion"])}
+            for row in ledger:
+                if len(row) >= 6:
+                    if row[0] == "asset":
+                        row[5] = "图生视频提示词"
+                    else:
+                        row[4:6] = [suggestions.get(row[0], "静帧"), ""]
+            csv_text = io.StringIO()
+            csv.writer(csv_text).writerows(ledger)
+            z.writestr("sources.csv", csv_text.getvalue().encode("utf-8-sig"))
+        else:
+            paths.update([p/"plan.json", p/"sources.csv"])
         for path in sorted(paths):
             z.write(path, str(path.relative_to(p)))
         for name in ("captions.ass", "captions.srt", "timeline.csv", "board.jpg", "export.json"):
@@ -228,10 +287,11 @@ def export(args, data, sources):
         size = [max(2, 2*round(v * min(1, 640/max(size))/2)) for v in size]
     effective = dict(data, size=size)
     if args.draft:
-        effective["shots"] = [dict(s, source="still") if not pair[1] else s
+        effective["shots"] = [dict(still_shot(s), still_motion="hold") if not pair[1] and s["source"] in VIDEO_DIRS else s
                               for s, pair in zip(data["shots"], sources)]
-    meta = dict(plan=data, size=size, draft=args.draft,
-                fallback=[i for (i, _, _, s), pair in zip(timeline(data), sources) if s["source"]=="flow" and not pair[1]],
+    meta = dict(plan=data, size=size, draft=args.draft, stills_only=args.stills_only,
+                push_shots=list(push_segments(effective)),
+                fallback=[i for (i, _, _, s), pair in zip(timeline(data), sources) if s["source"] in VIDEO_DIRS and not pair[1]],
                 audio_sha256=audio_hash(music) if music else None)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".city-film-") as tmp:
         out = Path(tmp)/"result"
@@ -242,6 +302,6 @@ def export(args, data, sources):
         verify(out, data)
         board(out, effective)
         if args.pack:
-            pack(p, out, data, sources, music)
+            pack(p, out, data, sources, music, args.stills_only)
         out.rename(target)
     print(target)

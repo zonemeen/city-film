@@ -3,6 +3,8 @@
   "title": "山海有味",
   "style": "fenghua",
   "fps": 29,
+  "provider": "none",
+  "still_motion": "push",
   "size": [960, 540],
   "font_zh": "Songti SC",
   "font_en": "DIN Condensed",

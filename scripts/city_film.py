@@ -16,6 +16,13 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 PRESETS = json.loads((ROOT / "assets/presets.json").read_text(encoding="utf-8"))
 STYLES = PRESETS["styles"]
+PROVIDERS = {
+    "none": "仅图片", "seedance": "Seedance", "happywan": "HappyWan",
+    "flow": "Google Flow", "other": "其他图生视频服务", "local": "已有本地视频",
+}
+# Keep the on-disk path of projects made before provider selection was added.
+VIDEO_DIRS = {"video": "videos", "flow": "flow"}
+STILL_MODES = ("push", "hold")
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-xerror", "-threads", "2", "-filter_threads", "2"]
 
 
@@ -53,12 +60,75 @@ def write_csv(path, rows):
         csv.writer(f).writerows(rows)
 
 
+def choose_provider(provider):
+    """The CLI prepares files only. Codex handles the logged-in page in chat."""
+    if provider is not None:
+        return provider
+    if not sys.stdin.isatty():
+        print("未指定 --provider，使用全图片模式。")
+        return "none"
+    keys = list(PROVIDERS)
+    print("这次有可用的图生视频服务吗？")
+    options = dict.fromkeys(("没有", "不用", "只用图片", "无"), "none")
+    for i, key in enumerate(keys):
+        print(f"  {i}  {PROVIDERS[key]}")
+        options.update(dict.fromkeys((str(i), key, PROVIDERS[key].lower()), key))
+    while True:
+        value = input("选择编号或服务名，直接回车仅用图片 > ").strip().lower() or "none"
+        if value in options:
+            return options[value]
+        print("请从上面的选项中选择。")
+
+
+def still_shot(shot):
+    return {k: v for k, v in dict(shot, source="still").items()
+            if k not in ("start", "step", "hold", "hit")}
+
+
+def still_plan(data):
+    """Build a standalone picture-only edition without changing the source project."""
+    mode = data.get("still_motion", "push") if data.get("provider") == "none" else "push"
+    return dict(data, provider="none", still_motion=mode,
+                shots=[still_shot(s) for s in data["shots"]])
+
+
+def should_push(shot, length, fps, mode):
+    return (shot["source"] == "still" and not shot.get("blueprint")
+            and shot.get("still_motion", mode) == "push"
+            and length >= max(3, 0.30 * fps))
+
+
+def source_rows(shots, fps, provider, mode):
+    by_asset = {}
+    start = 0
+    for shot in shots:
+        roles, advice = by_asset.setdefault(shot["asset"], ([], []))
+        roles.append(shot["role"])
+        suggestion = "静帧"
+        if shot["source"] in VIDEO_DIRS:
+            suggestion = PROVIDERS[provider]
+        elif should_push(shot, shot["end"] - start, fps, mode):
+            suggestion = "缓推"
+        if suggestion not in advice:
+            advice.append(suggestion)
+        start = shot["end"]
+    rows = [["asset", "画面用途", "参考出处", "Codex提示词", "运动建议", "图生视频提示词", "状态与质检"]]
+    for asset, (roles, advice) in sorted(by_asset.items()):
+        rows.append([asset, " / ".join(roles), "", "", " / ".join(advice), "", ""])
+    return rows
+
+
 def init(args):
     p = args.project
+    require(not p.exists() or (p.is_dir() and not any(p.iterdir())), f"目录已存在且非空，续做请读 {p}/plan.json")
+    provider = choose_provider(args.provider)
+    uses_video = provider != "none"
+    mode = args.still_motion or ("hold" if uses_video else "push")
     style = STYLES[args.style]
     key = style["timeline"]
     table = PRESETS["timelines"][key]
     data = dict(city=args.city, title=args.title or args.city, style=args.style, fps=table["fps"],
+                provider=provider, still_motion=mode,
                 size=[1920, 1080], font_zh="Songti SC", font_en="DIN Condensed")
     shots = []
     for i, (end, role) in enumerate(zip(table["edges"][1:], style["roles"]), 1):
@@ -67,15 +137,17 @@ def init(args):
             same = {12: 11, 16: 15, 24: 9, 25: 18, 26: 20, 27: 23}
         asset = same.get(i, i)
         s = dict(end=end, role=role, asset=f"{asset:02d}",
-                 source="flow" if i in style["motion"] else "still", zh="", en="")
-        if s["source"] == "flow":
+                 source="video" if uses_video and i in style["motion"] else "still", zh="", en="")
+        if s["source"] == "video":
             s.update(start=0, step=1)
         if key == "town":
             if i in (1, 39):
-                s.update(zh=args.city, hero=True, dark=True, start=68 if i == 1 else 0)
+                s.update(zh=args.city, hero=True, dark=True)
+                if s["source"] == "video" and i == 1:
+                    s["start"] = 68
             if i == 6:
                 s["blueprint"] = True
-            if i == 7 and args.style == "xiping":
+            if i == 7 and args.style == "xiping" and s["source"] == "video":
                 s["start"] = 8
             if i == 38:
                 s.update(zh="这里是", en="THIS IS")
@@ -83,32 +155,33 @@ def init(args):
             if i == 36:
                 s["zh"] = args.city
             if i == 38:
-                s.update(hold=25, hero=True, zh=data["title"], text_in=24)
+                s.update(hero=True, zh=data["title"], text_in=24)
+                if s["source"] == "video":
+                    s["hold"] = 25
         if key == "food":
             if i in same:
                 s.update(zoom=1.5, detail=True)
-                if s["source"] == "flow":
+                if s["source"] == "video":
                     s["start"] = {12: 26, 16: 26, 25: 10, 27: 7}[i]
-            if i in (11, 15, 21, 23):
+            if i in (11, 15, 21, 23) and s["source"] == "video":
                 s["hit"] = {11: 13, 15: 13, 21: 8, 23: 13}[i]
             if i == 28:
                 s.update(hero=True, zh=data["title"], text_in=16, en_in=21)
         shots.append(s)
-    require(not p.exists() or (p.is_dir() and not any(p.iterdir())), f"目录已存在且非空，续做请读 {p}/plan.json")
     p.mkdir(parents=True, exist_ok=True)
-    for name in ("stills", "flow", "covers", "review"):
+    for name in ("stills", "covers", "review"):
         (p / name).mkdir()
+    if uses_video:
+        (p / "videos").mkdir()
     def dump(x):
         return json.dumps(x, ensure_ascii=False)
     body = json.dumps(data, ensure_ascii=False, indent=2)[:-2] + ',\n  "shots": [\n    '
     (p / "plan.json").write_text(body + ",\n    ".join(map(dump, shots)) + "\n  ]\n}\n", encoding="utf-8")
-    rows = [["asset", "画面用途", "参考出处", "Codex提示词", "运动建议", "Flow提示词", "状态与质检"]]
-    for asset in sorted({s["asset"] for s in shots}):
-        parts = [s for s in shots if s["asset"] == asset]
-        flow = any(s["source"] == "flow" for s in parts)
-        rows.append([asset, " / ".join(s["role"] for s in parts), "", "", "Flow" if flow else "静帧", "", ""])
+    rows = source_rows(shots, data["fps"], provider, mode)
     write_csv(p / "sources.csv", rows)
-    print(p, style["label"], f"{len(shots)} 镜，{shots[-1]['end']} 帧，{len(rows)-1} 组素材。先按目的地改写角色和字幕。")
+    print(p, style["label"], PROVIDERS[provider], f"{len(shots)} 镜，{shots[-1]['end']} 帧，{len(rows)-1} 组素材。先按目的地改写角色和字幕。")
+    if provider not in ("none", "local"):
+        print("如需 Codex 操作，请在对话中粘贴已登录的创作页普通网址。不要提供密码或登录凭证。")
 
 
 def validate(p):
@@ -118,6 +191,8 @@ def validate(p):
     w, h = d["size"]
     require(all(type(i) is int and i >= 64 and i % 2 == 0 for i in (w, h)), "宽高须为正偶数且至少 64")
     require(d["shots"], "时间线为空")
+    require(d.get("provider", "local") in PROVIDERS, "未知服务，未列出的服务请使用 other")
+    require(d.get("still_motion", "hold") in STILL_MODES, "still_motion 应为 push 或 hold")
     for name in ("font_zh", "font_en"):
         require(isinstance(d[name], str) and not set(d[name]) & set(",{}\\\n\r"), "字体名含无效字符")
     prev = 0
@@ -126,7 +201,8 @@ def validate(p):
         require(type(s["end"]) is int and s["end"] > prev, msg + " 的 end 必须逐镜递增")
         n = s["end"] - prev
         require(isinstance(s["asset"], str) and s["asset"].isascii() and s["asset"].replace("-", "").replace("_", "").isalnum(), msg + " 素材编号无效")
-        require(s["source"] in ("flow", "still"), msg + " source 只能为 flow 或 still")
+        require(s["source"] == "still" or s["source"] in VIDEO_DIRS, msg + " source 应为 video 或 still")
+        require(s.get("still_motion", "hold") in STILL_MODES, msg + " still_motion 应为 push 或 hold")
         for k, default, floor in (("start", 0, 0), ("step", 1, 1), ("hold", 0, 0)):
             require(type(s.get(k, default)) is int and s.get(k, default) >= floor, msg + f" {k} 无效")
         for k in ("hold", "text_in", "en_in", "hit"):
@@ -190,9 +266,11 @@ def check_audio(path, d):
 
 def ingest(args, data):
     p, src = args.project, args.src
-    require(args.asset in {s["asset"] for s in data["shots"] if s["source"] == "flow"}, "镜头表中没有这个 Flow 素材号")
+    folders = {VIDEO_DIRS[s["source"]] for s in data["shots"]
+               if s["asset"] == args.asset and s["source"] in VIDEO_DIRS}
+    require(len(folders) == 1, "请在计划中为这个编号指定唯一的视频来源")
     require(src.is_file(), "请指定已下载完成的单条 MP4 或 ZIP")
-    dest = p / "flow" / (args.asset + ".mp4")
+    dest = p / folders.pop() / (args.asset + ".mp4")
     (p/"review").mkdir(exist_ok=True)
     dest.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=p) as temp:
@@ -234,21 +312,21 @@ def gather(p, data, draft=False, silent=False):
         if len(pics) != 1:
             errors.append(f"{i:02} 缺少或重复的底图 {key}")
             continue
-        movie = p / "flow" / (key + ".mp4")
-        use_movie = shot["source"] == "flow"
+        use_movie = shot["source"] in VIDEO_DIRS
+        movie = p / VIDEO_DIRS[shot["source"]] / (key + ".mp4") if use_movie else None
         if use_movie and not movie.is_file():
             if draft:
                 fallback.add(key)
                 use_movie = False
             else:
-                errors.append(f"{i:02} 缺少 Flow 原片 {movie.name}")
+                errors.append(f"{i:02} 缺少视频原片 {movie.relative_to(p)}，全图片版可用 --stills-only")
                 continue
         if use_movie:
-            if key not in streams:
-                streams[key] = int(probe(movie, count=True)["nb_read_frames"])
+            if movie not in streams:
+                streams[movie] = int(probe(movie, count=True)["nb_read_frames"])
             last = shot.get("start", 0) + (count - shot.get("hold", 0) - 1) * shot.get("step", 1)
-            if last >= streams[key]:
-                errors.append(f"{i:02} 需要读 {key} 第 {last} 帧，源文件末帧为 {streams[key]-1}")
+            if last >= streams[movie]:
+                errors.append(f"{i:02} 需要读 {key} 第 {last} 帧，源文件末帧为 {streams[movie]-1}")
         sources.append((pics[0], movie if use_movie else None))
     if not silent:
         if (p / "music.m4a").is_file():
@@ -273,18 +351,21 @@ def main():
     new.add_argument("--style", choices=STYLES, default="jianshui")
     new.add_argument("--city", required=True)
     new.add_argument("--title")
+    new.add_argument("--provider", choices=PROVIDERS, help="图生视频服务。none 仅用图片，local 使用已有视频")
+    new.add_argument("--still-motion", choices=STILL_MODES, help="静图缓推 push 或固定 hold")
     music = sub("music", "从已提供的音视频导入配乐，或在指定目录匹配相同音轨")
     music.add_argument("src", type=Path)
     music.add_argument("--custom", action="store_true")
     music.add_argument("--start", type=float, default=0)
-    flow = sub("ingest", "按明确的素材编号复制单条 Flow 视频并抽帧")
-    flow.add_argument("asset")
-    flow.add_argument("src", type=Path)
-    flow.add_argument("--member")
+    video = sub("ingest", "按素材编号复制单条视频并抽帧")
+    video.add_argument("asset")
+    video.add_argument("src", type=Path)
+    video.add_argument("--member")
     for mode in ("check", "render"):
         parser = sub(mode, "预检素材" if mode == "check" else "输出成片、无字版、双语字幕与总览")
         parser.add_argument("--silent", action="store_true", help="明确输出静音版")
-        parser.add_argument("--draft", action="store_true", help="低分辨率预览，缺少的 Flow 片段由底图占位")
+        parser.add_argument("--draft", action="store_true", help="低分辨率预览，缺少的视频由底图占位")
+        parser.add_argument("--stills-only", action="store_true", help="只使用底图，可正式导出，保留原项目")
         if mode == "render":
             parser.add_argument("--out", type=Path)
             parser.add_argument("--pack", action="store_true", help="附分镜、原片、字幕、配乐与时间表压缩包")
@@ -302,6 +383,8 @@ def main():
     import render
     if args.action == "verify":
         return render.verify(args.export.resolve(), data)
+    if args.stills_only:
+        data = still_plan(data)
     sources = gather(args.project, data, args.draft, args.silent)
     if args.action == "render":
         render.export(args, data, sources)
