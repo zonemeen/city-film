@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+!.env.example
+
+# Local production files and preview exports
+/work/
+/outputs/
+/assets/demo/draft*/
+/assets/demo/release*/
+/assets/demo/music.m4a
