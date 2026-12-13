@@ -1,0 +1,4 @@
+interface:
+  display_name: "城市文旅宣传片"
+  short_description: "策划城市游玩与美食短片，用 Codex 生图、Flow 制作动态镜头并卡点剪辑"
+  default_prompt: "用 $city-film 制作一支绍兴文旅短片，沿用奉化版的节奏，穿插水乡和当地小吃，附三张 3:4 封面。"
