@@ -1,0 +1,14 @@
+{
+  "city": "奉化",
+  "title": "山海有味",
+  "style": "fenghua",
+  "fps": 29,
+  "size": [960, 540],
+  "font_zh": "Songti SC",
+  "font_en": "DIN Condensed",
+  "shots": [
+    {"end": 6, "role": "象山港落日", "asset": "36", "source": "still", "zh": "", "en": ""},
+    {"end": 11, "role": "桃皮上的露珠", "asset": "37", "source": "still", "zh": "", "en": ""},
+    {"end": 63, "role": "奉化水蜜桃", "asset": "38", "source": "still", "zh": "奉化 · 山海有味", "en": "FENGHUA · NINGBO", "caption_y": 0.225}
+  ]
+}
