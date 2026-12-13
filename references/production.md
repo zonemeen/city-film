@@ -1,6 +1,6 @@
 # 本地制作与复核
 
-运行需要 Python 3.9+ 标准库、FFmpeg 和 FFprobe。导出用到 libx264、libass、edgedetect 和 drawgrid。中文字体默认宋体-简，英文 DIN Condensed，缺字时改为本机可用的中文宋体及窄体西文。参考片分析、生成服务和本地剪辑分开执行，以下命令不会向生成平台提交任务。
+运行需要 Python 3.9+ 标准库、FFmpeg 和 FFprobe。导出用到 libx264、libass、edgedetect 和 drawgrid。图片缓推还使用 loop 和 perspective 的逐帧模式。中文字体默认宋体-简，英文 DIN Condensed，缺字时改为本机可用的中文宋体及窄体西文。参考片分析、生成服务和本地剪辑分开执行，以下命令不会向生成平台提交任务。
 
 ## 1　新建或恢复
 
@@ -10,8 +10,19 @@
 SKILL="$(pwd)"
 P="$HOME/Movies/绍兴-越水人家"
 CF="$SKILL/scripts/city_film.py"
-python3 "$CF" new "$P" --city 绍兴 --title 越水人家 --style fenghua
+python3 "$CF" new "$P" --city 绍兴 --title 越水人家 --style fenghua --provider none
 ```
+
+按用户的回答给 `new` 传入 `--provider`。实际网址只在 Codex 会话中用于打开已登录的创作页，不作为命令行参数，也不写入项目。命令行交互时省略选项会出现菜单，非交互脚本省略选项时只用图片。Codex 在会话中仍须按 [SKILL.md](../SKILL.md) 先确认用户的选择。
+
+| 选择 | 参数 | 项目如何处理 |
+| --- | --- | --- |
+| 没有服务，或只用图片 | `none` | 每个镜头仅用 `stills/` 底图，默认缓推，可直接正式导出 |
+| Seedance、HappyWan、Google Flow | `seedance`、`happywan`、`flow` | 将预设中适合动作的部分标为 `video`，按所选服务准备首帧 |
+| 其他图生视频平台 | `other` | 以用户的实际创作页为准，同样接收 MP4 |
+| 已有本地视频 | `local` | 跳过询问网址、登录和在线生成，按手头素材调整来源 |
+
+各项参数只控制本地分镜和素材管理。网页操作和生成任务由 Codex 按实际可用的浏览器工具执行，或由用户提供已生成的文件。需要更改动静分配时同步调整计划中的 `source` 和 `sources.csv`。
 
 `new` 仅写分镜和台账，非空项目会被保留。续做时重新设定三个变量，查看已存在的计划、台账和导出目录。素材放在项目内，生成任务编号与账号相关信息仅留在项目私有日志里。可分享的 `sources.csv` 记录画面用途、公开参考出处、提示词、质检结果。核实来源时优先用用户给定的参考作品及其同级目录。不要把审核图当成最终原图。
 
@@ -42,17 +53,20 @@ python3 "$CF" music "$P" "$P/song.wav" --custom --start 8.5
 | `style, fps, size` | 预设名、输出整数帧率、宽高偶数对。先定画幅再生图 |
 | `end` | 正片独占结束帧，上一镜的 end 是当前镜头入点，首镜从 0 开始 |
 | `asset` | 素材编号字符串。数字、英文、短横线和下划线可用。相同编号共享原片，镜号和素材号可以不同 |
-| `source` | `still` 使用 `stills/编号.png`，也可用 jpg、jpeg、webp。每编号只留一份。选 `flow` 时另需 `flow/编号.mp4` |
+| `source` | `still` 使用 `stills/编号.png`，也可用 jpg、jpeg、webp。每编号只留一份。选 `video` 时另需 `videos/编号.mp4`。旧计划的 `flow` 仍对应 `flow/编号.mp4`，无需改名 |
 | `start, step, hold` | 动态源首帧、取帧步长和末帧追加定格数，默认 0、1、0。步长 2 代表隔一帧取一帧，检查实际运动速度 |
 | `hit` | 目标动作相对镜头首帧的偏移，只用于记录。观察源动作帧后手动令 `start = 源动作帧 − hit × step`，不可为负 |
 | `zoom, x, y` | 等比填满后再放大，默认 1。裁切余量中取 0–1 的横纵位置，默认各 0.5。没有余量时调位置无效 |
+| `still_motion` | 项目或单镜可设 `push` 轻缓推近、`hold` 固定。单镜设置优先。全图片项目默认 `push`，混剪项目和缺少设置的旧项目默认 `hold` |
 | `blueprint, grade` | 布尔值蓝晒效果。普通镜可设 `grade` 为饱和度、对比度、亮度数组，例如 `[1.04,1.02,-0.005]` |
 | `dark, hero, caption_y` | 用深字、加大标题、标题中线距顶的比例。默认明字、正常字号、高度的约 25% |
 | `text_in, en_in` | 中文和英文相对本镜首帧的延迟。英文默认跟随中文。SRT 供编辑，ASS 保留排版 |
 
-例如第 39 镜取主片第 0–67 帧，第 1 镜从第 68 帧开始取 40 帧。若前 5 帧不稳，两段同时后移 5 帧。用这一方法可让结尾循环至片头。一个地标需更多停留时，优先连接另一景别。新素材编号与镜头出现顺序不必连续。
+**全图片模式**直接跳到第 4 节。每个新画面采用单向推近，速度先慢后快再放缓，平均每秒放大约 2%，单次最多 4.5%。短于 0.30 秒的镜头和蓝晒线稿固定，字幕在运镜之后叠加。若首尾均为同一张主图，`hero` 同为真且 `zoom, x, y, grade` 完全相同，跨循环接续同一次推进。新建项目时可加 `--still-motion hold` 让所有画面完全静止。
 
-先按首帧内容和下载记录确认素材编号，将 Flow 已完成的下载复制归档。以下两条分别演示单个文件和 ZIP 条目，文件名要改成下载列表里的真实名称。导入后检查 `review` 里的首中尾预览。
+**混剪模式**按所选服务实际返回的帧数选取片段。例如第 39 镜取主片第 0–67 帧，第 1 镜从第 68 帧开始取 40 帧。若前 5 帧不稳，两段同时后移 5 帧。用这一方法可让结尾循环至片头。一个地标需更多停留时，优先连接另一景别。新素材编号与镜头出现顺序不必连续。
+
+先按首帧内容和下载记录确认素材编号，将已下载或用户提供的原片复制归档。以下两条分别演示单个文件和 ZIP 条目，文件名要改成下载列表里的真实名称。导入后检查 `review` 里的首中尾预览。
 
 ```sh
 python3 "$CF" ingest "$P" 01 "$HOME/Downloads/晨雾.mp4"
@@ -60,6 +74,8 @@ python3 "$CF" ingest "$P" 02 "$HOME/Downloads/水乡.zip" --member "clips/船行
 ```
 
 ## 4　预览和正式输出
+
+全图片与混剪项目使用同一套导出命令。下面示例假定已导入配乐。没有配乐时给 `check` 和 `render` 加 `--silent`。
 
 ```sh
 python3 "$CF" check "$P" --draft
@@ -69,8 +85,16 @@ python3 "$CF" render "$P" --pack
 python3 "$CF" verify "$P" "$P/release"
 ```
 
-- `--draft` 将长边限制为 640，允许缺失的 Flow 镜头暂以底图占位。占位镜号写入 `draft/export.json` 的 `fallback`。有意只用静图时直接在计划中改为 `still`。明确要静音版时给 `check`、`render` 加 `--silent`，目录名带 `-silent`。已有目录不会覆盖，再次渲染时加 `--out "$P/release-v2"`。
-- 正片输出目录含带字 `main.mp4`、无字 `clean.mp4`、`captions.ass`、`captions.srt`、`board.jpg`、`timeline.csv` 和 `export.json`。Flow 原声静音，AAC 转封装复用。两版共享同一时间线。字幕或片名需要特殊动画时，先在项目内单独实现，保留未烧字版本。
+用户在旧项目中改选只用图片时，无需重建计划或删除原片。用 `--stills-only` 为本次导出忽略所有视频，保留原时间线，压缩包里使用独立的全图片计划。该选项与是否保留配乐无关。
+
+```sh
+python3 "$CF" check "$P" --stills-only
+python3 "$CF" render "$P" --stills-only --pack --out "$P/pictures"
+python3 "$CF" verify "$P" "$P/pictures"
+```
+
+- `--draft` 将长边限制为 640，允许混剪中缺失的视频暂以底图占位。占位镜号写入 `draft/export.json` 的 `fallback`。有意只用静图时直接在计划中改为 `still`。明确要静音版时给 `check`、`render` 加 `--silent`，目录名带 `-silent`。已有目录不会覆盖，再次渲染时加 `--out "$P/release-v2"`。
+- 正片输出目录含带字 `main.mp4`、无字 `clean.mp4`、`captions.ass`、`captions.srt`、`board.jpg`、`timeline.csv` 和 `export.json`。视频原声静音，AAC 转封装复用。实际采用缓推的镜号列在 `export.json` 的 `push_shots` 中，`timeline.csv` 逐镜标注静图运镜。两版共享同一时间线。字幕或片名需要特殊动画时，先在项目内单独实现，保留未烧字版本。
 - `--pack` 另外生成 `clips/` 和 `edit.zip`。包内包括静音无字分镜、使用过的底图与原片、计划、台账、总览、字幕、时间表，以及本地项目的音轨（若有）。仅交给用户，公开发布或分享项目时单独审核可分发范围。封面和文案另存，避免把未选封面混入剪辑工程。
 
 ## 5　验收
