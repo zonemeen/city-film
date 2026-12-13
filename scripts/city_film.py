@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local project tools for the city-film skill. Requires Python 3.9+, FFmpeg and FFprobe."""
+"""Local city-film tools. Only media operations require FFmpeg and FFprobe."""
 import argparse
 import csv
 import hashlib
@@ -61,7 +61,7 @@ def write_csv(path, rows):
 
 
 def choose_provider(provider):
-    """The CLI prepares files only. Codex handles the logged-in page in chat."""
+    """Select the video workflow only. The host handles image tools and web access."""
     if provider is not None:
         return provider
     if not sys.stdin.isatty():
@@ -112,10 +112,44 @@ def source_rows(shots, fps, provider, mode):
         if suggestion not in advice:
             advice.append(suggestion)
         start = shot["end"]
-    rows = [["asset", "画面用途", "参考出处", "Codex提示词", "运动建议", "图生视频提示词", "状态与质检"]]
+    rows = [["asset", "画面用途", "参考出处", "生图提示词", "运动建议", "图生视频提示词", "状态与质检", "图片来源"]]
     for asset, (roles, advice) in sorted(by_asset.items()):
-        rows.append([asset, " / ".join(roles), "", "", " / ".join(advice), "", ""])
+        rows.append([asset, " / ".join(roles), "", "", " / ".join(advice), "", "", ""])
     return rows
+
+
+def export_prompts(project, plan, dest):
+    """Export completed image prompts, without media files, tools or a video account."""
+    shots = {}
+    for i, shot in enumerate(plan["shots"], 1):
+        shots.setdefault(shot["asset"], []).append(f"{i:02d}")
+    prompts = {}
+    with (project / "sources.csv").open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        fields = reader.fieldnames or []
+        # Earlier projects used a host-specific name for the same image prompt.
+        column = "生图提示词" if "生图提示词" in fields else "Codex提示词"
+        require(fields.count("asset") == fields.count(column) == 1, "sources.csv 需要唯一的 asset 和生图提示词列")
+        for row in reader:
+            asset = (row.get("asset") or "").strip()
+            if asset not in shots:
+                continue
+            require(None not in row, f"素材 {asset} 的列数过多，请用双引号包住含英文逗号的提示词")
+            require(asset not in prompts, f"素材 {asset} 在 sources.csv 中重复")
+            prompts[asset] = (row.get(column) or "").strip()
+    missing = [key for key in shots if not prompts.get(key)]
+    require(not missing, "请在 sources.csv 补齐以下素材的生图提示词后再导出 " + "、".join(missing))
+    w, h = plan["size"]
+    lines = [f"# {plan['title']} · 生图提示词", "",
+             f"{plan['city']} · {w} × {h} · {len(shots)} 张独立底图", ""]
+    for key, ids in shots.items():
+        lines.extend([f"## 素材 {key} · 第 {'、'.join(ids)} 镜", "", prompts[key], ""])
+    dest = dest or project / "image-prompts.md"
+    require(not dest.exists(), f"{dest} 已存在，使用 --out 另存新版")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("x", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print(f"已导出 {len(shots)} 条生图提示词", dest)
 
 
 def init(args):
@@ -181,7 +215,7 @@ def init(args):
     write_csv(p / "sources.csv", rows)
     print(p, style["label"], PROVIDERS[provider], f"{len(shots)} 镜，{shots[-1]['end']} 帧，{len(rows)-1} 组素材。先按目的地改写角色和字幕。")
     if provider not in ("none", "local"):
-        print("如需 Codex 操作，请在对话中粘贴已登录的创作页普通网址。不要提供密码或登录凭证。")
+        print("如需当前 Agent 操作，请在对话中粘贴已登录的图生视频创作页普通网址。不要提供密码或登录凭证。")
 
 
 def validate(p):
@@ -351,8 +385,10 @@ def main():
     new.add_argument("--style", choices=STYLES, default="jianshui")
     new.add_argument("--city", required=True)
     new.add_argument("--title")
-    new.add_argument("--provider", choices=PROVIDERS, help="图生视频服务。none 仅用图片，local 使用已有视频")
+    new.add_argument("--provider", choices=PROVIDERS, help="仅选择图生视频服务。none 仅用图片，local 使用已有视频")
     new.add_argument("--still-motion", choices=STILL_MODES, help="静图缓推 push 或固定 hold")
+    prompts = sub("prompts", "按出场顺序导出素材表中已填写的生图提示词，无需媒体文件")
+    prompts.add_argument("--out", type=Path, help="另存为新的 Markdown 文件，默认写入项目内的 image-prompts.md")
     music = sub("music", "从已提供的音视频导入配乐，或在指定目录匹配相同音轨")
     music.add_argument("src", type=Path)
     music.add_argument("--custom", action="store_true")
@@ -376,6 +412,8 @@ def main():
     if args.action == "new":
         return init(args)
     data = validate(args.project)
+    if args.action == "prompts":
+        return export_prompts(args.project, data, args.out)
     if args.action == "music":
         return attach(args, data)
     if args.action == "ingest":

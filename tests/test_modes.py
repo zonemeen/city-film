@@ -69,6 +69,66 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual(len({s["asset"] for s in data["shots"] if s["source"] == "video"}), 16)
             self.assertFalse(push_segments(data))
 
+    def test_prompt_export_without_media_or_video_tools(self):
+        p = self.root / "全片"
+        cli("new", p, "--style", "fenghua", "--city", "绍兴", "--title", "越水人家", "--provider", "none")
+        table = p / "sources.csv"
+        with table.open(encoding="utf-8-sig", newline="") as f:
+            header, *rows = csv.reader(f)
+        self.assertEqual(header[3], "生图提示词")
+        self.assertEqual(header[-1], "图片来源")
+        self.assertEqual(len(rows), 37)
+        for row in rows:
+            self.assertEqual(len(row), len(header))
+            row[2] = "https://example.invalid/private"
+            row[3] = f"画面 {row[0]}, 水乡\n16:9 无字"
+            row[5] = "仅用于视频的动作"
+            row[-1] = "仅提示词"
+        with table.open("w", encoding="utf-8-sig", newline="") as f:
+            csv.writer(f).writerows([header, *reversed(rows)])
+        with patch.dict("os.environ", {"PATH": ""}):
+            cli("prompts", p)
+        output = p / "image-prompts.md"
+        text = output.read_text(encoding="utf-8")
+        self.assertIn("越水人家", text)
+        self.assertIn("绍兴 · 1920 × 1080 · 37 张独立底图", text)
+        self.assertEqual(text.count("## 素材 "), 37)
+        self.assertIn("素材 01 · 第 01、39 镜", text)
+        self.assertIn("素材 07 · 第 06、07 镜", text)
+        self.assertEqual(text.count("画面 01, 水乡\n16:9 无字"), 1)
+        self.assertLess(text.index("素材 01"), text.index("素材 02"))
+        self.assertNotIn("https://", text)
+        self.assertNotIn("仅用于视频的动作", text)
+        self.assertIn("--out", cli("prompts", p, ok=False).stderr)
+        self.assertEqual(text, output.read_text(encoding="utf-8"))
+
+    def test_prompt_export_from_legacy_table(self):
+        p = self.root / "old"
+        p.mkdir()
+        shutil.copyfile(ROOT / "assets/demo/plan.json", p / "plan.json")
+        table = p / "sources.csv"
+        table.write_text("asset,Codex提示词\n38,水蜜桃\n37,露珠\n36,落日\n", encoding="utf-8")
+        dest = self.root / "exports" / "三镜.md"
+        cli("prompts", p, "--out", dest)
+        text = dest.read_text(encoding="utf-8")
+        self.assertLess(text.index("落日"), text.index("露珠"))
+        self.assertLess(text.index("露珠"), text.index("水蜜桃"))
+        self.assertFalse((p / "image-prompts.md").exists())
+
+    def test_invalid_prompt_rows_do_not_create_partial_exports(self):
+        p = self.root / "demo"
+        p.mkdir()
+        shutil.copyfile(ROOT / "assets/demo/plan.json", p / "plan.json")
+        for rows, reason in [
+            ("36,落日\n37,   \n", "37、38"),
+            ("36,落日\n36,夕阳\n", "重复"),
+            ("36,sky,sunset\n", "列数过多"),
+        ]:
+            with self.subTest(reason=reason):
+                (p / "sources.csv").write_text("asset,生图提示词\n" + rows, encoding="utf-8")
+                self.assertIn(reason, cli("prompts", p, ok=False).stderr)
+                self.assertFalse((p / "image-prompts.md").exists())
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Requires FFmpeg")
     def test_offline_exports_and_legacy_import(self):
         demo = self.root / "demo"
@@ -94,8 +154,14 @@ class ProjectTests(unittest.TestCase):
             shutil.copytree(ROOT / "assets/demo", p)
             old = validate(p)
             del old["still_motion"]
+            with (p/"sources.csv").open(encoding="utf-8-sig", newline="") as f:
+                ledger = list(csv.reader(f))
             if src == "flow":
                 del old["provider"]
+                ledger[0][3] = "Codex提示词"
+                ledger = [row[:-1] for row in ledger]
+                with (p/"sources.csv").open("w", encoding="utf-8-sig", newline="") as f:
+                    csv.writer(f).writerows(ledger)
             else:
                 old["provider"] = "happywan"
             old["shots"][-1].update(source=src, start=1, step=1)
@@ -118,6 +184,9 @@ class ProjectTests(unittest.TestCase):
                 z.extractall(p/"restore")
             cli("check", p/"restore", "--silent")
             cli("verify", p/"restore", only)
+            with (p/"restore/sources.csv").open(encoding="utf-8-sig", newline="") as f:
+                self.assertEqual(list(csv.reader(f)), ledger)
+            cli("prompts", p/"restore")
 
 
 if __name__ == "__main__":
